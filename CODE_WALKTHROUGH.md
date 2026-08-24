@@ -4,7 +4,13 @@ This is your study copy. Read section 1 first even if you're tempted to skip to 
 
 ## 1. The idea, in one paragraph
 
-RBAC answers "what can this user do" by asking which roles they hold. ABAC answers the same question a different way: it looks at *attributes* — plain facts about the user (their department, their clearance level) and plain facts about the thing they're trying to touch (its department, its sensitivity) — and runs a rule against them, fresh, on every single request. There's no role to look up and no pre-assigned bundle of permissions; the decision is computed each time from whatever attributes happen to be true right now. That's the whole mechanism. Everything else in this project is the same plumbing as the RBAC one (auth, database, routing) wrapped around three rule functions.
+RBAC answers "what can this user do" by asking which roles they hold. ABAC answers it differently:
+it looks at *attributes* — plain facts about the user and the thing they're trying to touch — and
+runs a rule against them, fresh, on every request. This branch takes that one step further than the
+original version of this project: not just the *attributes* but the *rules themselves* live as data
+in the database, not as hardcoded Python functions. Adding a new attribute, or a whole new access
+rule, is an `INSERT`, not a code change. Everything else in this project — auth, database wiring,
+routing — is unchanged plumbing around that one core idea.
 
 ## 2. How to run it
 
@@ -15,7 +21,13 @@ uv run python seed.py
 uv run uvicorn app.main:app --reload
 ```
 
-Open **http://localhost:8000/docs**. Log in as `bob@example.com` / `password123` (`POST /auth/login`, JSON body), authorize with the token, and call `GET /documents` — you'll see two documents. Now log out and log in as `alice@example.com` / `password123` instead, call the same endpoint — you'll see three. Same endpoint, same code path, different results, because the two users have different attributes. That difference *is* ABAC; everything else exists to make that moment possible.
+Open **http://localhost:8000/docs**. Log in as `bob@example.com` / `password123`, authorize with
+the token, call `GET /documents` — two documents. Log in as `alice@example.com` instead — three.
+Same endpoint, same code path, different results, because the two users have different attributes
+and the engine reads them fresh every time.
+
+To run against PostgreSQL instead of SQLite, see the README's "Using PostgreSQL instead of SQLite"
+section — nothing in the code changes, only `DATABASE_URL`.
 
 To run the automated tests:
 
@@ -25,88 +37,178 @@ uv run pytest
 
 ## 3. File-by-file walkthrough
 
-Same order as the RBAC walkthrough — the order data flows through the app, not alphabetical.
+In the order data flows through the app, not alphabetical.
 
-### `app/database.py` — identical in shape to the RBAC project
+### `app/database.py` — unchanged
 
-One SQLAlchemy `engine`, a `SessionLocal` factory, and a `get_db()` generator FastAPI calls per request. Nothing ABAC-specific here — every project in this pair sets up storage the same way.
+One SQLAlchemy `engine`, a `SessionLocal` factory, `get_db()`. Nothing about this rewrite touched
+how the database connection itself works.
 
-### `app/models.py` — the shape of the data, and what's *not* here
+### `app/models.py` — four kinds of tables, each with one job
 
-Two tables: `User` and `Document`. Compare the field list to the RBAC project's `models.py`: there's no `Role`, no `Permission`, no join tables. Instead, `User` carries `department` and `clearance_level` directly as columns, and `Document` carries `department` and `sensitivity` directly. That absence is the point — in ABAC, attributes are just data sitting on the record itself, not a separate layer of indirection you look up.
+This is the file that actually changed shape. Compare it to what it looked like before this
+branch: `User` and `Document` used to carry `department`/`clearance_level`/`sensitivity` directly as
+columns. Now they carry only what's mechanically necessary to exist — auth fields for `User`,
+title/body/owner for `Document`. Nothing policy-relevant lives on them anymore.
 
-### `app/schemas.py` — same job as in RBAC
+Two new tables per entity hold what used to be columns: `UserAttribute` and `DocumentAttribute`,
+both shaped `(entity_id, name, value)` with `value` as JSON. `(user 3, "department", "engineering")`
+is a row, not a column. That's what makes adding `country` or `hospital_id` later an `INSERT`
+instead of a migration.
 
-Pydantic models for what goes in and out of the API, kept separate from the database models so the JWT/password fields never leak into a response and a column rename doesn't silently change the public API. `UserCreate` and `DocumentCreate` now carry the attribute fields (`department`, `clearance_level` / `sensitivity`) since those have to come from somewhere when a user or document is created.
+The genuinely new idea: `Policy` and `PolicyCondition`. A `Policy` row is a header — "ALLOW `read`
+on `document` if..." — and each `PolicyCondition` row belonging to it is one ANDed line: compare an
+attribute (`left_source`/`left_key`) against another attribute or a literal
+(`right_source`/`right_key`/`right_value`) using an operator (`==`, `>=`, etc.). Multiple `Policy`
+rows for the same `(resource_type, action)` are OR'd — that's how the original "same department OR
+sufficient clearance" read rule becomes two single-condition policies instead of one two-condition
+one. See `seed.py` for exactly what rows the three original rules turn into.
 
-### `app/security.py` and `app/auth.py` — copy-identical pattern to RBAC
+### `app/schemas.py` — unchanged
 
-Password hashing (bcrypt via passlib), JWT issuing/decoding, and a plain JSON + `HTTPBearer` login (not OAuth2's form-encoded flow) — same reasoning as the RBAC project: `HTTPBearer` reads a token out of the `Authorization` header and nothing else, without dragging in OAuth2 concepts (scopes, grant types) this project has no use for. `get_current_user` answers "who is calling"; it's identical to RBAC's version because authentication doesn't change between the two projects — only authorization does.
+`UserCreate`, `DocumentCreate`, and friends still have exactly the same fields
+(`department`, `clearance_level`, `sensitivity`) they always did. This is worth noticing: the public
+API contract didn't change at all. A client of this API can't tell the difference between this
+version and the one before it — only what's underneath changed.
 
-### `app/policies.py` — the enforcement point (the file that matters most)
+### `app/security.py` and `app/auth.py` — mostly unchanged, one real difference
 
-This is RBAC's `rbac.py`, rewritten around attributes instead of roles. Three plain functions:
+Password hashing, JWT issuing/decoding, `HTTPBearer` login — identical to before. The one thing
+that had to change: `register()` and `me()` used to return the `User` ORM object directly and let
+FastAPI read `department`/`clearance_level` straight off it. Since those aren't columns anymore,
+both routes now explicitly fetch the attribute rows and build the response by hand
+(`_to_user_out`). `get_current_user` itself didn't need to change — it only ever needed identity
+(email), never attributes.
 
-```python
-def can_read(user: User, document: Document) -> bool:
-    return user.department == document.department or user.clearance_level >= document.sensitivity
-```
+### `app/environment.py` — what used to be policies.py, narrowed to one job
 
-Read that literally: same department, or cleared high enough — no lookup table involved, just two attribute comparisons. `can_create` and `can_delete` follow the same shape, just with different attributes in play (see the README's rule table). Nothing here is hidden behind a class hierarchy or a rules engine — a policy in this project is just a function that returns `True` or `False`.
+This file used to hold `can_read`/`can_create`/`can_delete` too. Now it holds only
+`BUSINESS_HOURS_START`/`END`, `get_current_time()`, and `is_business_hours()` — unchanged from
+before, deliberately (kept as plain constants, not moved into the database, per an earlier decision
+on this project). Environment attributes are a genuinely different case from subject/resource
+attributes: there's no persistent "environment" entity to attach a row to, so they're assembled
+fresh each request in code — the same way `get_current_time()` always worked as a dependency (real
+clock in production, frozen in tests) rather than a stored value. `build_environment(now)` is the
+one new thing here: it's the dict the engine compares `environment.*` conditions against.
 
-The one new idea here that RBAC's dependencies didn't need: `get_current_time()`. RBAC never had to reason about "when" — a role either grants a permission or it doesn't, full stop. ABAC's `can_delete` needs an *environment* attribute (is it currently business hours), and that has to come from somewhere. `get_current_time()` is a dependency function exactly like `get_db()` — normally it returns the real clock, but tests override it to a fixed value so the business-hours check doesn't depend on when you happen to run the test suite. Same override mechanism, same reason for existing.
+### `app/engine.py` — the enforcement point now
 
-### `app/routes/documents.py` — three endpoints, three different shapes of check
+This replaces `can_read`/`can_create`/`can_delete`. Where those were three functions, each
+hardcoding which attributes to compare, this is one function — `is_allowed(db, user, resource_type,
+action, resource_attrs, environment)` — that finds whichever `Policy` rows exist for this
+`(resource_type, action)`, evaluates each one's conditions, and grants access if *any* policy's
+conditions *all* hold. No matching policy → denied by default. Nothing in this file needs to change
+when a rule changes; only the data does.
 
-This is where the RBAC and ABAC projects diverge the most, and it's worth reading closely:
+Worth reading `_condition_holds` closely: it treats a missing attribute (nobody ever set it) as an
+automatic fail, not a coincidental pass — a condition can't "accidentally" succeed just because
+both sides are `None`. And a `TypeError` from comparing incompatible types (a policy author's typo)
+fails the condition rather than crashing the request. Both are deliberate fail-closed choices.
 
-- **`GET /documents`** doesn't gate the whole endpoint — it fetches every document and filters the list through `can_read` per row: `[doc for doc in db.query(Document).all() if can_read(user, doc)]`. RBAC's list endpoint either worked for your role or 403'd outright; that's not possible here, because whether you can read *depends on which document you're asking about*. Row-level filtering is the natural consequence of attributes living on the resource instead of a fixed role grant — not a stylistic choice.
-- **`POST /documents`** checks attributes against the *document being proposed*, before it's saved: `can_create(user, payload.department, payload.sensitivity)`. There's no existing row to load yet, so the check runs against the incoming request body directly.
-- **`DELETE /documents/{id}`** loads the real document, then runs `can_delete(user, doc, now)` — the only rule that pulls in all three attribute categories at once: subject (`clearance_level`), resource (`sensitivity`), and environment (`now`).
+### `app/db/repository.py`, `repositories.py`, `attributes.py` — unchanged, reused further
 
-### `app/main.py` — wiring, same shape as RBAC
+`Repository` itself didn't change at all for this rewrite — it's now shared by six models instead
+of two (`User`, `Document`, `UserAttribute`, `DocumentAttribute`, `Policy`, `PolicyCondition`),
+proof that "one generic class, reused" wasn't just true by coincidence with exactly two models.
+`attributes.py` is new but thin: `get_attribute`/`set_attribute`/`get_all_attributes` are just
+`Repository.get_by`/`.create`/`.list` under names that read naturally at the call site.
 
-Creates the app, calls `Base.metadata.create_all` on startup, registers the `auth` and `documents` routers. No `admin` router here — there's no role-assignment concept in ABAC; a real version of this project would instead need an endpoint to update a user's own attributes, which is out of scope for this demo.
+### `app/routes/documents.py` — same three endpoints, now calling the engine
 
-### `seed.py` — three users, three documents, chosen deliberately
+`list_documents`, `create_document`, `delete_document` keep the same shape as before — filter,
+gate-then-create, gate-then-delete — but each now builds a `resource_attrs` dict (fetched from the
+database for read/delete, built from the incoming payload for create, since there's no row yet) and
+an `environment` dict, then calls `is_allowed(...)` instead of a specific named function. Responses
+are composed explicitly via `_to_document_out`, for the same reason `auth.py` needed
+`_to_user_out` — `department`/`sensitivity` aren't columns to read off the ORM object anymore.
 
-Not random data: alice/bob are in the same department but different clearance levels, and carol is in a different department entirely, specifically so the interesting cross-department cases actually show up when you try the API by hand (see the README's "Trying it out" section for exactly which calls to make).
+### `seed.py` — now seeds rules, not just data
 
-### `tests/test_access_control.py` — proof the rules actually hold
+Same three demo users and three demo documents as always, but `department`/`clearance_level`/
+`sensitivity` are inserted as attribute rows instead of set as columns. The new part is the
+`POLICIES` list at the top of the file — it's the literal data-form of the three original rules,
+and it's worth reading side by side with the docstring in `engine.py` to see the mapping concretely.
 
-Five tests, each one a direct translation of a line from the README's rule table into an assertion: same-department read always works regardless of sensitivity; cross-department read depends on clearance; create is scoped to your own department and capped by your own clearance; delete needs both clearance *and* business hours, checked independently (a `frozen_time` fixture flips the clock between "10am" and "10pm" without touching real time).
+### `tests/` — three files, one for each layer
+
+`test_repository.py` proves the generic class works identically across three structurally
+different models (an identity row, an attribute row). `test_engine.py` tests the interpreter in
+total isolation — no HTTP, no seed data, just hand-built `Policy`/`PolicyCondition` rows — covering
+AND, OR-across-policies, default-deny, missing attributes, inactive policies, and non-ALLOW
+effects. `test_access_control.py` is the same 5 end-to-end scenarios as before this rewrite,
+asserting the exact same outcomes — the point of this whole exercise was that *where* the rules
+live changed, not *what* they decide.
 
 ## 4. Why this isn't as complicated as it might feel
 
-Ignoring `__init__.py` files, this is 9 files and a similar line count to the RBAC project. Split the same way as before:
+This genuinely is a bigger project than it was — being honest about that rather than pretending
+otherwise. But it splits into pieces the same way as before:
 
-**Boilerplate shared with every FastAPI project in this pair** (not ABAC-specific): `database.py`, `schemas.py`, `security.py`, `auth.py`, `main.py` — these are near-identical to the RBAC project on purpose.
+**Boilerplate shared with every FastAPI project in this pair**: `database.py`, `schemas.py`,
+`security.py`, `main.py` — untouched by any of this.
 
-**The actual ABAC logic**: three functions in `policies.py`, totaling about 15 lines, plus the one-line filter expression in `list_documents`. That's genuinely the whole mechanism. If you want the one-sentence version for a manager conversation: *"every check reads a couple of attributes off the user and the resource and compares them — there's no roles table anywhere in this project."*
+**The generic machinery, proven to actually generalize**: `db/repository.py` — one class, ~30
+lines, now doing real work across six models instead of two.
+
+**The policy engine itself**: `engine.py` is about 60 lines including comments, and it's the whole
+mechanism — one function that reads rows and compares them. The complexity moved from "three
+hardcoded functions" to "one generic interpreter plus the data it interprets" — it didn't
+disappear, it relocated to where it can be changed without a deploy.
 
 ## 5. Questions your manager might ask, and how to answer them
 
-**"How is this different from the RBAC project you built?"**
-RBAC pre-assigns permissions to roles and roles to users, so a check is really "does any role this user holds include permission X." ABAC has no roles at all — every check reads live attributes off the user and the resource (department, clearance, sensitivity, sometimes time) and evaluates a rule against them on the spot. RBAC answers "who is this person," ABAC answers "what's true about this specific request right now."
+**"Why did you rebuild this as a policy engine instead of leaving the three functions as they were?"**
+Because the requirement changed: being able to add a new attribute or a new access rule without
+shipping code isn't something three hardcoded Python functions can do, no matter how well-written
+they are. The functions were the right choice when the attribute set was fixed and known — two
+attributes per model, unlikely to change. Once "add attributes and rules on the fly" became a real
+requirement, the trade flipped: the flexibility is worth the added indirection.
 
-**"Why does the document list look different depending on who's logged in?"**
-Because `GET /documents` filters per row instead of gating the whole endpoint. Each document has its own department and sensitivity, so "can I read this" is a question that has to be asked once per document, not once per request. That's `list_documents` in `routes/documents.py` — a plain filter over `can_read`.
+**"Isn't storing attributes as untyped JSON risky?"**
+Yes, and that's a real cost, not a hidden one — a policy author's typo (comparing a string where a
+number belongs) now fails at evaluation time instead of being caught by the database schema the way
+a typed `Integer` column would catch it. `engine.py` fails closed on bad comparisons rather than
+crashing, which limits the damage, but it doesn't eliminate the trade. It's the accepted price of
+"change things without deploying."
 
-**"What's the environment attribute doing there, and why does it need special test handling?"**
-`can_delete` checks business hours as well as clearance, to show that ABAC rules can factor in things beyond who-you-are and what-you're-touching. The clock is read through a `get_current_time()` dependency instead of calling `datetime.now()` directly inside the rule, so tests can freeze it to a known value — otherwise a test asserting "deletes are blocked at 10pm" would only pass if you happened to run the suite at 10pm.
+**"How do you know the rewrite didn't change behavior?"**
+`test_access_control.py` is literally the same 5 scenarios, asserting the same outcomes, as the
+version of this project before this rewrite — same-department read, cross-department read gated by
+clearance, create scoped to department+clearance, delete requiring clearance, delete requiring
+business hours. All 5 still pass unchanged. That's the actual evidence, not just an assertion.
 
-**"How do you know the rules actually hold?"**
-`tests/test_access_control.py` — 5 tests, each asserting one specific boundary from the rules: same-department read, cross-department read gated by clearance, create scoped to department+clearance, delete requiring clearance, delete requiring business hours. They run against an isolated in-memory database.
+**"How would I add a new attribute, like `country`, without touching code?"**
+`set_attribute(user_attr_repo, user.id, "country", "IN")` — one `INSERT`. `engine.py` doesn't need
+to know `country` exists in advance; `get_all_attributes` reads whatever rows are actually there.
 
-**"When would you reach for ABAC over RBAC in a real system?"**
-RBAC is simpler to reason about and administer when access genuinely maps onto a small number of job functions ("admin," "editor," "viewer") — you manage access by moving people between roles. ABAC is worth the extra complexity when access depends on data that doesn't fit neatly into a role — multi-tenant systems (a user's org/department), fine-grained sensitivity levels, time- or location-based restrictions, or anything where the *combination* of attributes matters more than a fixed job title. Plenty of real systems use both: coarse RBAC roles for broad capability, ABAC-style attribute checks layered on top for the fine-grained cases.
+**"How would I add a whole new rule, like the hospital example we discussed?"**
+Insert a `Policy` row (`resource_type`, `action`, `effect="ALLOW"`) and its `PolicyCondition` rows
+— one row per ANDed line of the rule. `seed.py`'s `POLICIES` list is a working example of exactly
+this, for the three simpler rules already in this project.
 
-**"What would you change before this went to production?"**
-Same three answers as the RBAC project, in the same order of importance: no refresh-token/revocation story for JWTs yet; `SECRET_KEY` needs to come from a real secrets manager instead of an env-var default; SQLite would move to Postgres for concurrent writes (a one-line `DATABASE_URL` change). Specific to this project: `get_current_time()` reads the server's local clock, which is a reasonable stand-in for a demo but a real system would want a timezone-aware business calendar rather than raw server time.
+**"What's the actual cost of this flexibility, beyond the type-safety point?"**
+Performance: an access check is now several queries (subject attributes, resource attributes,
+matching policies, their conditions) plus in-Python evaluation, versus one column comparison
+before. Irrelevant at this project's scale, genuinely worth an indexing/caching strategy at real
+scale. Also debuggability: "why was this denied" now means tracing through rows in three tables
+instead of reading one function — which is exactly why an authorization decision log (recording
+which policy and which condition passed or failed) is a natural next addition, though it isn't
+built in this pass.
 
-## 6. If you want to simplify further
+**"When would you NOT do this — just keep it as hardcoded functions?"**
+When the attribute set and rule set are genuinely fixed and known, and nobody except an engineer is
+ever going to change them. Reaching for a data-driven policy engine to handle two attributes that
+will never change is solving a problem you don't have — the complexity here is only worth it
+because the requirement (change without deploying) was real and explicit, not because it's
+generically "better."
 
-- **Drop the business-hours rule** and keep `can_delete` to just clearance — removes the `get_current_time` dependency and the environment-attribute teaching point, but simplifies `policies.py` and the tests that depend on frozen time.
-- **Drop the create-time attribute check** and just require login for `POST /documents` — loses the "department + clearance ceiling" lesson but removes one of the three rules if two feels like enough to make the point.
+## 6. If you want to go further
 
-Say the word if you want either cut before showing this to anyone.
+- **An authorization decision log.** Record which `Policy`/`PolicyCondition` passed or failed per
+  request — the natural next feature now that every check is already made of named, loggable
+  pieces, and something raised earlier in this project as wanted.
+- **OR/nested conditions.** Right now conditions within a policy are AND-only, and OR only happens
+  across separate policies. A real boolean-tree evaluator would support arbitrary nesting, at real
+  added complexity to `engine.py`.
+- **A rule-authoring UI.** The whole point of this design is that rules are just database rows —
+  the natural next step is a small admin UI so someone who isn't an engineer can actually add them.

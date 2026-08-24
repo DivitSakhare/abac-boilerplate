@@ -9,6 +9,12 @@ and three documents:
   - "Engineering Onboarding":  engineering, sensitivity 1
   - "Engineering Architecture": engineering, sensitivity 3
   - "Finance Report":          finance,     sensitivity 2
+
+These are the exact same five test scenarios as before the policy-engine
+rewrite, asserting the exact same outcomes. That's deliberate: the point of
+this rewrite was that WHERE the rules live changed, not what they decide.
+The only structural difference from before is `seeded_db` now inserts
+attribute rows and Policy/PolicyCondition rows instead of setting columns.
 """
 
 from datetime import datetime
@@ -20,9 +26,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base, get_db
+from app.db.attributes import set_attribute
+from app.db.repository import Repository
+from app.environment import get_current_time
 from app.main import app
-from app.models import Document, User
-from app.policies import get_current_time
+from app.models import Document, DocumentAttribute, Policy, PolicyCondition, User, UserAttribute
 from app.security import hash_password
 
 engine = create_engine(
@@ -43,59 +51,90 @@ def override_get_db():
 
 app.dependency_overrides[get_db] = override_get_db
 
+# Same rule set as seed.py -- see that file for why the read rule is two
+# separate policies (representing the original "OR") instead of one.
+POLICIES = [
+    (
+        "document",
+        "read",
+        "same-department",
+        [("subject", "department", "==", "resource", "department", None)],
+    ),
+    (
+        "document",
+        "read",
+        "sufficient-clearance",
+        [("subject", "clearance_level", ">=", "resource", "sensitivity", None)],
+    ),
+    (
+        "document",
+        "create",
+        "create-own-department-within-clearance",
+        [
+            ("subject", "department", "==", "resource", "department", None),
+            ("subject", "clearance_level", ">=", "resource", "sensitivity", None),
+        ],
+    ),
+    (
+        "document",
+        "delete",
+        "delete-clearance-and-business-hours",
+        [
+            ("subject", "clearance_level", ">=", "resource", "sensitivity", None),
+            ("environment", "business_hours", "==", "literal", None, True),
+        ],
+    ),
+]
+
 
 @pytest.fixture(scope="module", autouse=True)
 def seeded_db():
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
     try:
-        alice = User(
-            email="alice@example.com",
-            hashed_password=hash_password("password123"),
-            department="engineering",
-            clearance_level=3,
-        )
-        bob = User(
-            email="bob@example.com",
-            hashed_password=hash_password("password123"),
-            department="engineering",
-            clearance_level=1,
-        )
-        carol = User(
-            email="carol@example.com",
-            hashed_password=hash_password("password123"),
-            department="finance",
-            clearance_level=2,
-        )
-        db.add_all([alice, bob, carol])
-        db.flush()
+        user_repo = Repository(User, db)
+        user_attr_repo = Repository(UserAttribute, db)
+        doc_repo = Repository(Document, db)
+        doc_attr_repo = Repository(DocumentAttribute, db)
+        policy_repo = Repository(Policy, db)
+        condition_repo = Repository(PolicyCondition, db)
 
-        db.add_all(
-            [
-                Document(
-                    title="Engineering Onboarding",
-                    body="...",
-                    owner_id=bob.id,
-                    department="engineering",
-                    sensitivity=1,
-                ),
-                Document(
-                    title="Engineering Architecture",
-                    body="...",
-                    owner_id=alice.id,
-                    department="engineering",
-                    sensitivity=3,
-                ),
-                Document(
-                    title="Finance Report",
-                    body="...",
-                    owner_id=carol.id,
-                    department="finance",
-                    sensitivity=2,
-                ),
-            ]
-        )
-        db.commit()
+        users = {
+            "alice@example.com": ("engineering", 3),
+            "bob@example.com": ("engineering", 1),
+            "carol@example.com": ("finance", 2),
+        }
+        user_ids = {}
+        for email, (department, clearance) in users.items():
+            user = user_repo.create({"email": email, "hashed_password": hash_password("password123")})
+            set_attribute(user_attr_repo, user.id, "department", department)
+            set_attribute(user_attr_repo, user.id, "clearance_level", clearance)
+            user_ids[email] = user.id
+
+        documents = [
+            ("Engineering Onboarding", "engineering", 1, "bob@example.com"),
+            ("Engineering Architecture", "engineering", 3, "alice@example.com"),
+            ("Finance Report", "finance", 2, "carol@example.com"),
+        ]
+        for title, department, sensitivity, owner_email in documents:
+            doc = doc_repo.create({"title": title, "body": "...", "owner_id": user_ids[owner_email]})
+            set_attribute(doc_attr_repo, doc.id, "department", department)
+            set_attribute(doc_attr_repo, doc.id, "sensitivity", sensitivity)
+
+        for resource_type, action, _description, conditions in POLICIES:
+            policy = policy_repo.create({"resource_type": resource_type, "action": action, "effect": "ALLOW"})
+            for left_source, left_key, operator, right_source, right_key, right_value in conditions:
+                condition_repo.create(
+                    {
+                        "policy_id": policy.id,
+                        "left_source": left_source,
+                        "left_key": left_key,
+                        "operator": operator,
+                        "right_source": right_source,
+                        "right_key": right_key,
+                        "right_value": right_value,
+                    }
+                )
     finally:
         db.close()
     yield

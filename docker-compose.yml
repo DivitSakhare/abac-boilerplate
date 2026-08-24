@@ -1,0 +1,24 @@
+# Local PostgreSQL for development -- not a production configuration.
+# The credentials below are dev-only defaults, fine for a container that
+# only ever talks to localhost.
+#
+# Usage:
+#   docker compose up -d
+#   export DATABASE_URL=postgresql+psycopg://abac:abac@localhost:5432/abac
+#   uv run python seed.py
+#   uv run uvicorn app.main:app --reload
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: abac
+      POSTGRES_PASSWORD: abac
+      POSTGRES_DB: abac
+    ports:
+      - "5432:5432"
+    volumes:
+      - abac_postgres_data:/var/lib/postgresql/data
+
+volumes:
+  abac_postgres_data:
